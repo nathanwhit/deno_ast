@@ -2818,6 +2818,117 @@ export class C {
   }
 
   #[test]
+  fn test_transpile_type_only_module_keeps_comments() {
+    let code = transpile_with_options(
+      "file:///mod.ts",
+      r#"// Copyright 2018-2026 the authors. MIT license.
+
+/**
+ * @module
+ * The types.
+ */
+
+// note: about the types
+
+/** A type. */
+export type A = string;
+
+/** An interface, dropped like swc */
+export interface B {
+  /** dropped with the interface */
+  b: A;
+}
+// after the last statement
+"#,
+      &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+      code,
+      r#"// Copyright 2018-2026 the authors. MIT license.
+/**
+ * @module
+ * The types.
+ */
+// note: about the types
+/** A type. */
+export {};
+// after the last statement
+"#
+    );
+  }
+
+  #[test]
+  fn test_transpile_removed_statements_comments_like_swc() {
+    let code = transpile_with_options(
+      "file:///mod.ts",
+      r#"// header
+
+import type { T } from "./t.ts";
+import { type U } from "./u.ts";
+import { a } from "./a.ts";
+
+// before interface
+interface I {
+  // inside interface
+  x: number;
+}
+
+/** before type alias */
+type Alias = T; // after type alias
+
+// before declare
+declare const d: number;
+
+/** overload */
+export function f(x: string): void;
+export function f(x: any) {
+  // before type in function
+  type Inner = string;
+  return a + (x as Inner); // after return
+}
+
+export class C {
+  /** before declared field */
+  declare x: number;
+  /** before method */
+  m() {}
+}
+
+// a commented out
+// block
+export type Last = U;
+// at the end
+"#,
+      &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+      code,
+      r#"// header
+import { a } from "./a.ts";
+export function f(x) {
+  return a + x; // after return
+}
+export class C {
+  /** before method */
+  m() {}
+}
+// at the end
+"#
+    );
+
+    // the comment after the last statement when it's removed
+    let code = transpile_with_options(
+      "file:///mod.ts",
+      "const a = 1;\n// before type\ntype T = string; // after type\n",
+      &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(code, "const a = 1;\n// after type\n");
+  }
+
+  #[test]
   fn test_transpile_trailing_comments_keep_source_map() {
     let source = r#"import type { T } from "./t.ts";
 const a: T = 1; // one

@@ -10,9 +10,14 @@
 //! - The comments of a node replaced by one at the same position (ex. an
 //!   import transformed to a variable declaration).
 //!
+//! - The comments after the program's last statement when a transform
+//!   removes it (ex. a commented out block after a type alias), which are
+//!   printed at the end of the program.
+//!
 //! It also moves the header above the helpers inlined at the start of the
 //! file. Like swc, the comments of other removed statements (ex. the JSDoc of
-//! an interface) are dropped rather than printed above an unrelated statement.
+//! an interface, or a `// @ts-ignore`) are dropped rather than printed above
+//! an unrelated statement.
 
 use oxc::ast::AstKind;
 use oxc::ast::CommentKind;
@@ -31,12 +36,15 @@ use std::collections::HashSet;
 pub(super) struct CommentAnchors {
   /// Start of the first statement.
   first_statement_start: Option<u32>,
+  /// The node and span of the last statement.
+  last_statement: Option<(NodeId, Span)>,
 }
 
 impl CommentAnchors {
   pub fn collect(program: &Program<'_>) -> Self {
     CommentAnchors {
       first_statement_start: program.body.first().map(|s| s.span().start),
+      last_statement: program.body.last().map(|s| (s.node_id(), s.span())),
     }
   }
 
@@ -83,11 +91,15 @@ impl CommentAnchors {
       // The node the comment belonged to was removed or replaced. Give the
       // comment to a node at the same position (ex. the variable declaration
       // replacing an import) or, for the file's header, to the new first
-      // statement. Like swc, the comments of other removed statements (ex. the
-      // JSDoc of an interface) are dropped.
+      // statement, and for the comments after the last statement, to the end
+      // of the program. Like swc, the comments of other removed statements
+      // (ex. the JSDoc of an interface) are dropped.
       let owner = if comment.is_leading() {
         if orphaned_header_start == Some(comment.attached_to) {
-          first_statement
+          // When no statement from the source remains (ex. a module of
+          // types emitted as `export {};`), the header goes to the top of
+          // the program.
+          Some(first_statement.unwrap_or(NodeId::ROOT))
         } else {
           nodes.starts.get(&comment.attached_to).copied()
         }
@@ -98,6 +110,15 @@ impl CommentAnchors {
           .get(&comment.attached_to)
           .map(|id| (*id, CommentPlacement::Trailing))
       };
+      // Like swc, the comments after the last statement are kept when it's
+      // removed (ex. a commented out block after a type alias).
+      let owner = owner.or_else(|| {
+        let (last_id, last_span) = self.last_statement?;
+        (comment.node_id.get() == Some(last_id)
+          && comment.placement == CommentPlacement::Trailing
+          && comment.span.start >= last_span.end)
+          .then_some((NodeId::ROOT, CommentPlacement::Trailing))
+      });
       match owner {
         Some((id, placement)) => {
           comment.node_id.set(Some(id));
