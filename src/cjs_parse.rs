@@ -7,7 +7,6 @@ use oxc::ast::ast::*;
 use oxc::ast_visit::Visit;
 use oxc::ast_visit::walk;
 
-use crate::JSStrExt;
 use crate::ParsedSource;
 
 pub type CjsAnalysis = crate::ModuleExportsAndReExports;
@@ -87,11 +86,14 @@ impl CjsVisitor {
     }
     match &args[1] {
       Argument::StringLiteral(str_lit) => {
-        let lit_value = str_lit.value.to_str_lossy();
+        // like cjs-module-lexer, skip names with lone surrogates
+        let Some(lit_value) = str_lit.value.as_str() else {
+          return;
+        };
         if is_valid_object_define_obj_lit(&args[2]) {
-          self.add_export(&lit_value);
+          self.add_export(lit_value);
         } else {
-          self.add_unsafe_getter(&lit_value);
+          self.add_unsafe_getter(lit_value);
         }
       }
       Argument::Identifier(ident) => {
@@ -316,7 +318,8 @@ fn get_member_expr_prop_text(member: &MemberExpression) -> Option<String> {
     }
     MemberExpression::ComputedMemberExpression(computed) => {
       if let Expression::StringLiteral(str_lit) = &computed.expression {
-        Some(str_lit.value.to_string_lossy())
+        // like cjs-module-lexer, skip names with lone surrogates
+        str_lit.value.as_str().map(|s| s.to_string())
       } else {
         None
       }
@@ -614,7 +617,8 @@ fn get_property_key_name(key: &PropertyKey) -> Option<String> {
     PropertyKey::StaticIdentifier(ident) => Some(ident.name.to_string()),
     PropertyKey::StaticStringLiteral(str_lit)
     | PropertyKey::StringLiteral(str_lit) => {
-      Some(str_lit.value.to_string_lossy())
+      // like cjs-module-lexer, skip names with lone surrogates
+      str_lit.value.as_str().map(|s| s.to_string())
     }
     _ => None,
   }
@@ -703,6 +707,20 @@ mod test {
 
     tester.assert_exports(vec!["a", "b", "c"]);
     tester.assert_reexports(vec!["fs"]);
+  }
+
+  #[test]
+  fn lone_surrogate_export_names() {
+    let tester = parse_cjs(
+      r#"
+      exports['\u{D83C}'] = 'no';
+      exports['\u{D83C}\u{DF10}'] = 'yes';
+      module.exports['\uDC00'] = 'no';
+      Object.defineProperty(exports, '\uD800', { value: 'no' });
+      module.exports = { '\uD83C': 1, b: 2 };"#,
+    );
+
+    tester.assert_exports(vec!["\u{1F310}", "b"]);
   }
 
   #[test]
