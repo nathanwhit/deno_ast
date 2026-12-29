@@ -244,7 +244,8 @@ impl<'a> ParsedSource<'a> {
       && self.program.source_type.is_module()
       && crate::parsed_source::compute_is_script_from_body(&self.program.body)
     {
-      transforms::CjsScriptExports::new(allocator).transform(&mut self.program);
+      transforms::CjsScriptExports::new(allocator, &self.program)
+        .transform(&mut self.program);
     }
 
     let transpile_options =
@@ -276,20 +277,21 @@ impl<'a> ParsedSource<'a> {
 
     // Apply custom pre-transforms
     if transpile_options.var_decl_imports {
-      let mut strip_exports = transforms::StripExports::new(allocator);
+      let mut strip_exports =
+        transforms::StripExports::new(allocator, &self.program);
       strip_exports.visit_program(&mut self.program);
 
       // Transform import declarations to variable declarations before
       // the TS pass so that the transformer doesn't optimize them away
-      let mut import_to_var = transforms::ImportDeclsToVarDecls::new(allocator);
+      let mut import_to_var =
+        transforms::ImportDeclsToVarDecls::new(allocator, &self.program);
       import_to_var.visit_program(&mut self.program);
     }
 
     if self.program.source_type.is_typescript() {
-      let source_text = self.program.source_text;
-      transforms::HoistFieldInitializers::new(allocator, source_text)
+      transforms::HoistFieldInitializers::new(allocator, &self.program)
         .visit_program(&mut self.program);
-      transforms::RemoveLabeledTypes::new(allocator)
+      transforms::RemoveLabeledTypes::new(allocator, &self.program)
         .visit_program(&mut self.program);
     }
 
@@ -374,27 +376,22 @@ impl<'a> ParsedSource<'a> {
     // inserted by the JSX transform to variable declarations
     let has_jsx_transform = transpile_options.jsx.is_some();
     if transpile_options.var_decl_imports && has_jsx_transform {
-      let mut import_to_var = transforms::ImportDeclsToVarDecls::new(allocator);
+      let mut import_to_var =
+        transforms::ImportDeclsToVarDecls::new(allocator, &self.program);
       import_to_var.visit_program(&mut self.program);
     }
 
-    let (trailing_comments, inline_comments) = match comment_anchors {
-      Some(comment_anchors) => {
-        comment_anchors.prepare_comments(&mut self.program);
-        comments::collect_comments_to_reinsert(&self.program)
-      }
-      None => (Vec::new(), Vec::new()),
-    };
+    if let Some(comment_anchors) = comment_anchors {
+      comment_anchors.prepare_comments(&mut self.program);
+    }
 
     // Emit
     let file_name = self.specifier.as_str();
-    Ok(crate::emit::emit_with_trailing_comments(
+    Ok(crate::emit::emit(
       &self.program,
       self.text.as_ref(),
       file_name,
       emit_options,
-      &trailing_comments,
-      &inline_comments,
     )?)
   }
 }
@@ -646,12 +643,14 @@ fn build_transform_options(
     DecoratorsTranspileOption::None => DecoratorOptions::default(),
     DecoratorsTranspileOption::Ecma => DecoratorOptions {
       legacy: false,
+      lower: None,
       emit_decorator_metadata: false,
       strict_null_checks: true,
     },
     DecoratorsTranspileOption::LegacyTypeScript { emit_metadata } => {
       DecoratorOptions {
         legacy: true,
+        lower: None,
         emit_decorator_metadata: *emit_metadata,
         strict_null_checks: true,
       }
@@ -810,10 +809,10 @@ pub fn transform_program<'a>(
   )?;
 
   if program.source_type.is_typescript() {
-    let source_text = program.source_text;
-    transforms::HoistFieldInitializers::new(allocator, source_text)
+    transforms::HoistFieldInitializers::new(allocator, program)
       .visit_program(program);
-    transforms::RemoveLabeledTypes::new(allocator).visit_program(program);
+    transforms::RemoveLabeledTypes::new(allocator, program)
+      .visit_program(program);
   }
 
   let transform_options = build_transform_options(options, specifier);
@@ -2599,8 +2598,10 @@ export function f(a) {
   // dangling in function
 }
 const obj = {
-  a: 1, // trailing a
-  b: `x`
+  a: 1 // trailing a
+  ,
+  b: `x` // after template
+  
 };
 /**
  * Indented
@@ -2719,25 +2720,13 @@ function f(a: number) {
         .unwrap();
     assert_eq!(
       code,
-      r#"function send(
-  // deno-lint-ignore no-explicit-any
-  { request }, path /*: string */) {}
-const arr = [
-  1,
-  // two
-  2,
-  /* three */ 3
-];
-cmd
-  // the option
-  .option("-a") /* another */ ?.option("-b");
-const v = 
-  // the value
-  x * 2;
-function f(a) {
-  return a;
-}
-"#
+      // oxc's codegen prints all of these comments, though not always
+      // indented like swc did
+      "function send(\n// deno-lint-ignore no-explicit-any\n{ request }, path /*: string */) {}\n\
+const arr = [\n  1,\n  \n  // two\n  2,\n  \n  /* three */ 3\n];\n\
+cmd // the option\n.option(\"-a\") /* another */?.option(\"-b\");\n\
+const v = \n// the value\nx * 2;\n\
+function f(a) {\n  return (\n  // not after `return`, where a line break would end the statement\n  a);\n}\n"
     );
 
     // the source map points at the same code
@@ -2762,7 +2751,12 @@ function f(a) {
         [token.get_src_col() as usize..];
       for name in ["request", "path", "option", "cmd", "x", "a", "2", "3"] {
         if original.starts_with(name) {
-          assert!(generated.starts_with(name), "{generated:?} <- {original:?}");
+          // oxc's codegen prints a blank line before the leading comments
+          // of an array element, and maps the element at its indentation
+          assert!(
+            generated.starts_with(name) || generated.trim().is_empty(),
+            "{generated:?} <- {original:?}"
+          );
           checked += 1;
         }
       }

@@ -12,14 +12,16 @@ use oxc::allocator::Allocator;
 use oxc::ast::ast::Argument;
 use oxc::ast::ast::BindingPattern;
 use oxc::ast::ast::Expression;
+use oxc::ast::ast::FunctionType;
 use oxc::ast::ast::ImportDeclarationSpecifier;
 use oxc::ast::ast::Program;
 use oxc::ast::ast::Statement;
 use oxc::ast_visit::VisitMut;
-use oxc::parser::Parser;
+use oxc::parser::Source;
 use oxc::span::SPAN;
 use oxc::span::SourceType;
 use oxc::span::Span;
+use oxc::syntax::scope::ScopeFlags;
 
 /// Module the transformer is told to import helpers from. It is never
 /// emitted: every import of it is replaced by an inlined helper.
@@ -76,16 +78,20 @@ pub(super) fn inline_helpers<'a>(
         "Transpiling this code needs the runtime helper `{helper}`, which deno_ast cannot inline."
       ));
     };
-    let source = allocator.alloc_str(&source.replace("__name__", local));
-    let ret = Parser::new(allocator, source, SourceType::mjs()).parse();
-    debug_assert!(ret.diagnostics.is_empty(), "{:?}", ret.diagnostics);
-    let mut helper_program = ret.program;
+    let source = source.replace("__name__", local);
+    // Parsed as an expression to take node ids from the program's counter,
+    // as codegen finds the comments to print by node id.
+    let expr = Source::from_str(&source, SourceType::mjs(), allocator)
+      .parse_expression_with_node_ids(program.next_node_id);
+    debug_assert!(expr.is_ok(), "{:?}", expr.as_ref().err());
+    let Ok(Expression::FunctionExpression(mut function)) = expr else {
+      unreachable!("helper source is a function");
+    };
+    function.r#type = FunctionType::FunctionDeclaration;
+    function.pife = false;
     // The helper's spans point into its own source, not the file's.
-    ResetSpans.visit_program(&mut helper_program);
-    let stmt = helper_program
-      .body
-      .pop()
-      .expect("helper source has a statement");
+    ResetSpans.visit_function(&mut function, ScopeFlags::Function);
+    let stmt = Statement::FunctionDeclaration(function);
     program.body[index] = stmt;
     index += 1;
   }

@@ -172,7 +172,7 @@ impl Analyzer<'_> {
         }
       }
       BindingPattern::ArrayPattern(arr) => {
-        for elem in arr.elements.iter().flatten() {
+        for elem in arr.elements.iter().filter_map(|e| e.as_binding_pattern()) {
           self.declare_binding_pattern(kind, elem);
         }
         if let Some(rest) = &arr.rest {

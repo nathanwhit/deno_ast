@@ -2,32 +2,28 @@
 
 //! Adjusts comments so oxc's codegen prints them like swc did.
 //!
-//! oxc's codegen prints a leading comment where it prints the node starting at
-//! the comment's `attached_to` position, so it doesn't print:
+//! oxc's codegen prints each comment with the node that owns it, so it
+//! doesn't print the comments of nodes a transform removed or replaced. Like
+//! swc, this keeps:
 //! - The file's header comments when a transform removes the first statement
 //!   (ex. an `import type`), which lost license headers.
-//! - Comments before the `}` of a block.
+//! - The comments of a node replaced by one at the same position (ex. an
+//!   import transformed to a variable declaration).
 //!
-//! swc printed both. Codegen does print legal comments whose node is missing,
-//! before the next statement or at the end of the block, so these comments
-//! are marked as legal.
-//!
-//! Like swc, the comments of other removed statements (ex. the JSDoc of an
-//! interface) are dropped rather than printed above an unrelated statement.
+//! It also moves the header above the helpers inlined at the start of the
+//! file. Like swc, the comments of other removed statements (ex. the JSDoc of
+//! an interface) are dropped rather than printed above an unrelated statement.
 
-use oxc::ast::Comment;
-use oxc::ast::CommentContent;
+use oxc::ast::AstKind;
 use oxc::ast::CommentKind;
+use oxc::ast::CommentPlacement;
 use oxc::ast::ast::*;
 use oxc::ast_visit::Visit;
-use oxc::ast_visit::walk;
 use oxc::span::GetSpan;
-use oxc::span::GetSpanMut;
+use oxc::syntax::node::NodeId;
 
-use crate::emit::InlineComment;
-use crate::emit::TrailingComment;
-use crate::emit::is_line_terminator;
 use crate::emit::line_starts;
+use std::collections::HashMap;
 use std::collections::HashSet;
 
 /// Positions comments can be attached to in the program before it's
@@ -35,20 +31,13 @@ use std::collections::HashSet;
 pub(super) struct CommentAnchors {
   /// Start of the first statement.
   first_statement_start: Option<u32>,
-  /// Positions of the `}` ending statement lists.
-  statement_list_ends: HashSet<u32>,
 }
 
 impl CommentAnchors {
   pub fn collect(program: &Program<'_>) -> Self {
-    let mut collector = AnchorCollector {
-      anchors: CommentAnchors {
-        first_statement_start: program.body.first().map(|s| s.span().start),
-        statement_list_ends: HashSet::new(),
-      },
-    };
-    collector.visit_program(program);
-    collector.anchors
+    CommentAnchors {
+      first_statement_start: program.body.first().map(|s| s.span().start),
+    }
   }
 
   /// Prepares the comments of the transformed program for codegen.
@@ -66,8 +55,16 @@ impl CommentAnchors {
         .is_none_or(|first| first.span().start != *start)
     });
 
+    let mut nodes = LiveNodes::default();
+    nodes.visit_program(program);
+    let first_statement = program
+      .body
+      .iter()
+      .find(|stmt| stmt.span() != oxc::span::SPAN)
+      .map(|stmt| stmt.node_id());
+
     for comment in program.comments.iter_mut() {
-      if comment.is_pure() || comment.is_no_side_effects() {
+      if comment.is_annotation() {
         continue;
       }
       // Codegen reindents each line of a multi-line block comment, which
@@ -76,12 +73,37 @@ impl CommentAnchors {
       if comment.kind == CommentKind::MultiLineBlock {
         comment.kind = CommentKind::SingleLineBlock;
       }
-      if comment.is_leading()
-        && !comment.is_legal()
-        && (orphaned_header_start == Some(comment.attached_to)
-          || self.statement_list_ends.contains(&comment.attached_to))
+      if comment
+        .node_id
+        .get()
+        .is_some_and(|id| nodes.ids.contains(&id))
       {
-        mark_preserved_when_orphaned(comment);
+        continue;
+      }
+      // The node the comment belonged to was removed or replaced. Give the
+      // comment to a node at the same position (ex. the variable declaration
+      // replacing an import) or, for the file's header, to the new first
+      // statement. Like swc, the comments of other removed statements (ex. the
+      // JSDoc of an interface) are dropped.
+      let owner = if comment.is_leading() {
+        if orphaned_header_start == Some(comment.attached_to) {
+          first_statement
+        } else {
+          nodes.starts.get(&comment.attached_to).copied()
+        }
+        .map(|id| (id, CommentPlacement::Leading))
+      } else {
+        nodes
+          .ends
+          .get(&comment.attached_to)
+          .map(|id| (*id, CommentPlacement::Trailing))
+      };
+      match owner {
+        Some((id, placement)) => {
+          comment.node_id.set(Some(id));
+          comment.placement = placement;
+        }
+        None => comment.node_id.set(None),
       }
     }
 
@@ -89,9 +111,31 @@ impl CommentAnchors {
   }
 }
 
+/// The nodes of the transformed program.
+#[derive(Default)]
+struct LiveNodes {
+  ids: HashSet<NodeId>,
+  /// The outermost node starting at each position.
+  starts: HashMap<u32, NodeId>,
+  /// The outermost node ending at each position.
+  ends: HashMap<u32, NodeId>,
+}
+
+impl<'a> Visit<'a> for LiveNodes {
+  fn enter_node(&mut self, kind: AstKind<'a>) {
+    let id = kind.node_id();
+    self.ids.insert(id);
+    let span = kind.span();
+    if !span.is_empty() {
+      self.starts.entry(span.start).or_insert(id);
+      self.ends.entry(span.end).or_insert(id);
+    }
+  }
+}
+
 /// Moves the file's header comments above the helpers inlined at the start
-/// of the program (ex. the legacy decorator helpers), so a license header
-/// stays at the top of the file, after any directives.
+/// of the program (ex. the decorator helpers), so a license header stays at
+/// the top of the file, after any directives.
 ///
 /// The header is the comments before the first statement up to the last
 /// one that is legal, belonged to a removed first statement, or is followed
@@ -146,192 +190,16 @@ fn move_header_above_inserted_statements(
   let Some(last) = (0..candidates.len()).rev().find(|&i| ends_header(i)) else {
     return;
   };
-  let header = &candidates[..=last];
-  let anchor = program.comments[header[0]].span.start;
-  for &index in header {
-    program.comments[index].attached_to = anchor;
+  let first_helper = program.body[0].node_id();
+  for &index in &candidates[..=last] {
+    let comment = &mut program.comments[index];
+    comment.node_id.set(Some(first_helper));
+    comment.placement = CommentPlacement::Leading;
   }
-  // An empty span has no source mapping, so this only prints the header
-  // before the first inserted statement.
-  *program.body[0].span_mut() = oxc::span::Span::empty(anchor);
 }
 
 /// Whether the text between two comments, or a comment and its statement,
 /// contains an empty line.
 fn has_blank_line(text: &str) -> bool {
   line_starts(text).len() > 2 && text.chars().all(char::is_whitespace)
-}
-
-fn mark_preserved_when_orphaned(comment: &mut Comment) {
-  comment.content = if comment.content == CommentContent::Jsdoc {
-    CommentContent::JsdocLegal
-  } else {
-    CommentContent::Legal
-  };
-}
-
-struct AnchorCollector {
-  anchors: CommentAnchors,
-}
-
-impl AnchorCollector {
-  fn add_statement_list_end(&mut self, span: oxc::span::Span) {
-    if span.end > span.start {
-      self.anchors.statement_list_ends.insert(span.end - 1);
-    }
-  }
-}
-
-impl<'a> Visit<'a> for AnchorCollector {
-  // comments in ambient declarations are removed with them
-  fn visit_ts_namespace_declaration(
-    &mut self,
-    it: &TSNamespaceDeclaration<'a>,
-  ) {
-    if !it.declare {
-      walk::walk_ts_namespace_declaration(self, it);
-    }
-  }
-
-  fn visit_ts_global_declaration(&mut self, _it: &TSGlobalDeclaration<'a>) {}
-
-  fn visit_ts_external_module_declaration(
-    &mut self,
-    _it: &TSExternalModuleDeclaration<'a>,
-  ) {
-  }
-
-  fn visit_block_statement(&mut self, it: &BlockStatement<'a>) {
-    self.add_statement_list_end(it.span);
-    walk::walk_block_statement(self, it);
-  }
-
-  fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
-    self.add_statement_list_end(it.span);
-    walk::walk_function_body(self, it);
-  }
-
-  fn visit_static_block(&mut self, it: &StaticBlock<'a>) {
-    self.add_statement_list_end(it.span);
-    walk::walk_static_block(self, it);
-  }
-}
-
-/// Collects the comments oxc's codegen doesn't print, but swc did:
-/// - Comments that end a source line after code, like `const a = 1; // one`.
-///   They are appended to the generated line holding the last code from
-///   their source line.
-/// - Other comments inside a line (ex. before a call argument or array
-///   element, or `a /*: T */`). They are inserted next to the code they're
-///   attached to, unless codegen printed them.
-///
-/// Both are placed using the source map (see `emit_with_trailing_comments`).
-pub(super) fn collect_comments_to_reinsert<'a>(
-  program: &Program<'a>,
-) -> (Vec<TrailingComment<'a>>, Vec<InlineComment<'a>>) {
-  let source_text = program.source_text;
-  let mut trailing = Vec::new();
-  let mut inline = Vec::new();
-  for comment in program.comments.iter() {
-    // Codegen prints these in a canonical form, and legal comments (also the
-    // ones `prepare_comments` marked) before the next statement when it
-    // doesn't print them where they are.
-    if comment.is_pure() || comment.is_no_side_effects() || comment.is_legal() {
-      continue;
-    }
-    let text = comment.span.source_text(source_text);
-    if !text.starts_with("//") && !text.starts_with("/*") {
-      // an HTML-like comment
-      continue;
-    }
-    if comment.is_leading() {
-      inline.push(InlineComment {
-        start: comment.span.start,
-        text,
-        leading_anchor: Some(comment.attached_to),
-      });
-      continue;
-    }
-    let start = comment.span.start as usize;
-    let end = comment.span.end as usize;
-    let line_start = source_text[..start]
-      .rfind(is_line_terminator)
-      .map_or(0, |i| {
-        i + source_text[i..].chars().next().unwrap().len_utf8()
-      });
-    let line_end = source_text[end..]
-      .find(is_line_terminator)
-      .map_or(source_text.len(), |i| end + i);
-    // after code and the last thing on its line
-    if !text.contains(is_line_terminator)
-      && !source_text[line_start..start].trim().is_empty()
-      && source_text[end..line_end].trim().is_empty()
-    {
-      trailing.push((comment.span, text));
-    } else {
-      inline.push(InlineComment {
-        start: comment.span.start,
-        text,
-        leading_anchor: None,
-      });
-    }
-  }
-  if trailing.is_empty() && inline.is_empty() {
-    return (Vec::new(), Vec::new());
-  }
-
-  let mut finder = TextSpanningNodes {
-    multi_line_templates: Vec::new(),
-    has_jsx: false,
-  };
-  finder.visit_program(program);
-  // Generated lines may end in JSX text, where a comment would be text.
-  if finder.has_jsx {
-    return (Vec::new(), Vec::new());
-  }
-
-  let line_starts = line_starts(source_text);
-  let trailing = trailing
-    .into_iter()
-    // a comment in a multi-line template's `${}` would end up in its text
-    .filter(|(span, _)| {
-      !finder
-        .multi_line_templates
-        .iter()
-        .any(|template| template.start < span.start && span.end < template.end)
-    })
-    .map(|(span, text)| TrailingComment {
-      source_line: (line_starts.partition_point(|&s| s <= span.start as usize)
-        - 1) as u32,
-      text,
-    })
-    .collect();
-  (trailing, inline)
-}
-
-struct TextSpanningNodes {
-  multi_line_templates: Vec<oxc::span::Span>,
-  has_jsx: bool,
-}
-
-impl<'a> Visit<'a> for TextSpanningNodes {
-  fn visit_template_literal(&mut self, it: &TemplateLiteral<'a>) {
-    if it.quasis.len() > 1
-      && it
-        .quasis
-        .iter()
-        .any(|quasi| quasi.value.raw.as_str().contains(is_line_terminator))
-    {
-      self.multi_line_templates.push(it.span);
-    }
-    walk::walk_template_literal(self, it);
-  }
-
-  fn visit_jsx_element(&mut self, _it: &JSXElement<'a>) {
-    self.has_jsx = true;
-  }
-
-  fn visit_jsx_fragment(&mut self, _it: &JSXFragment<'a>) {
-    self.has_jsx = true;
-  }
 }

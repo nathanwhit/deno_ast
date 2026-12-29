@@ -95,6 +95,9 @@ fn parse<'a>(
     parse_regular_expression: false,
     // like swc, allow a top-level `return` in JavaScript (ex. CommonJS)
     allow_return_outside_function: !source_type.is_typescript(),
+    // oxc skips building the module record by default, but it backs
+    // `ParsedSource::module_record()`, exports and module syntax detection
+    build_module_record: true,
     ..Default::default()
   };
 
@@ -200,7 +203,10 @@ fn parse<'a>(
   // surface the error here rather than silently accepting the module syntax.
   // `import.meta` also counts as module syntax, but oxc reports it itself.
   if source_type.is_script()
-    && ret.module_record.has_module_syntax
+    && ret
+      .module_record
+      .as_ref()
+      .is_some_and(|record| record.has_module_syntax)
     && let Some(span) = first_module_decl_span(&ret.program)
   {
     return Err(ParseDiagnostic::from_message(
@@ -257,7 +263,9 @@ fn parse<'a>(
     text: source,
     source_text_info: Default::default(),
     program: ret.program,
-    module_record: ret.module_record,
+    module_record: ret.module_record.unwrap_or_else(|| {
+      oxc::syntax::module_record::ModuleRecord::new(allocator)
+    }),
     tokens: ret.tokens,
     diagnostics,
     scoping,

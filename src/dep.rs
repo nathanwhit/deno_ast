@@ -17,7 +17,6 @@ use oxc::ast::ast::ObjectExpression;
 use oxc::ast::ast::ObjectPropertyKind;
 use oxc::ast::ast::Program;
 use oxc::ast::ast::PropertyKey;
-use oxc::ast::ast::PropertyKind;
 use oxc::ast::ast::TSImportEqualsDeclaration;
 use oxc::ast::ast::TSImportType;
 use oxc::ast::ast::TSModuleReference;
@@ -592,7 +591,7 @@ fn parse_dynamic_import_attributes_from_expr(
       ObjectPropertyKind::ObjectProperty(prop) => prop,
       _ => return ImportAttributes::Unknown,
     };
-    if prop.kind != PropertyKind::Init || prop.key.is_computed() {
+    if prop.key.is_computed() {
       return ImportAttributes::Unknown;
     }
     let key = match &prop.key {

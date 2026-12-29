@@ -115,8 +115,11 @@ impl CjsVisitor {
       Expression::ObjectExpression(object_lit) => {
         for prop in &object_lit.properties {
           match prop {
-            ObjectPropertyKind::ObjectProperty(prop) => {
-              if let Some(prop_name) = get_property_key_name(&prop.key) {
+            ObjectPropertyKind::ObjectProperty(_)
+            | ObjectPropertyKind::MethodProperty(_) => {
+              if let Some(prop_name) =
+                object_prop_key(prop).and_then(get_property_key_name)
+              {
                 if is_supported_object_prop(prop) {
                   self.add_export(&prop_name);
                 } else {
@@ -458,67 +461,75 @@ fn has_supported_get_prop(obj: &ObjectExpression) -> bool {
   is_supported_get_prop(get_prop)
 }
 
+/// The `get` property of an `Object.defineProperty` descriptor.
+#[derive(Clone, Copy)]
+enum GetProp<'a> {
+  /// `get: <expr>`
+  Value(&'a Expression<'a>),
+  /// `get() {}` (or an accessor named `get`)
+  Method(&'a Function<'a>),
+}
+
 fn get_object_define_get_prop<'a>(
   obj: &'a ObjectExpression,
-) -> Option<&'a ObjectProperty<'a>> {
+) -> Option<GetProp<'a>> {
   obj
     .properties
     .iter()
-    .filter_map(|p| match p {
-      ObjectPropertyKind::ObjectProperty(prop) => {
-        if get_property_key_name(&prop.key)
-          .map(|n| n == "get")
-          .unwrap_or(false)
-        {
-          Some(prop.as_ref())
-        } else {
-          None
+    .filter_map(|p| {
+      let (key, prop) = match p {
+        ObjectPropertyKind::ObjectProperty(prop) => {
+          (&prop.key, GetProp::Value(&prop.value))
         }
-      }
-      _ => None,
+        ObjectPropertyKind::MethodProperty(method) => {
+          (&method.key, GetProp::Method(&method.value))
+        }
+        ObjectPropertyKind::SpreadProperty(_) => return None,
+      };
+      get_property_key_name(key)
+        .is_some_and(|n| n == "get")
+        .then_some(prop)
     })
     .next()
 }
 
-fn is_supported_object_prop(prop: &ObjectProperty) -> bool {
-  if prop.method || prop.shorthand {
-    return true;
-  }
-  // It's a key-value prop or getter
-  if prop.kind == PropertyKind::Get {
-    // getter
-    match &prop.value {
-      Expression::FunctionExpression(func) => func
-        .body
-        .as_ref()
-        .map(|b| is_non_side_effect_block_stmt(b))
-        .unwrap_or(false),
-      _ => false,
-    }
-  } else {
-    true
+fn object_prop_key<'a>(
+  prop: &'a ObjectPropertyKind<'a>,
+) -> Option<&'a PropertyKey<'a>> {
+  match prop {
+    ObjectPropertyKind::ObjectProperty(prop) => Some(&prop.key),
+    ObjectPropertyKind::MethodProperty(method) => Some(&method.key),
+    ObjectPropertyKind::SpreadProperty(_) => None,
   }
 }
 
-fn is_supported_get_prop(prop: &ObjectProperty) -> bool {
-  if prop.method {
-    // method shorthand
-    match &prop.value {
+fn is_supported_object_prop(prop: &ObjectPropertyKind) -> bool {
+  match prop {
+    // key-value or shorthand
+    ObjectPropertyKind::ObjectProperty(_) => true,
+    ObjectPropertyKind::MethodProperty(method) => match method.kind {
+      ObjectMethodKind::Method | ObjectMethodKind::Set => true,
+      ObjectMethodKind::Get => method
+        .value
+        .body
+        .as_ref()
+        .is_some_and(|b| is_non_side_effect_block_stmt(b)),
+    },
+    ObjectPropertyKind::SpreadProperty(_) => false,
+  }
+}
+
+fn is_supported_get_prop(prop: GetProp) -> bool {
+  match prop {
+    GetProp::Method(func) => func
+      .body
+      .as_ref()
+      .is_some_and(|b| is_non_side_effect_block_stmt(b)),
+    GetProp::Value(value) => match value {
       Expression::FunctionExpression(func) => func
         .body
         .as_ref()
-        .map(|b| is_non_side_effect_block_stmt(b))
-        .unwrap_or(false),
-      _ => false,
-    }
-  } else {
-    // key-value
-    match &prop.value {
-      Expression::FunctionExpression(func) => func
-        .body
-        .as_ref()
-        .map(|b| is_non_side_effect_block_stmt(b))
-        .unwrap_or(false),
+        .is_some_and(|b| is_non_side_effect_block_stmt(b)),
       Expression::ArrowFunctionExpression(arrow) => match &arrow.body {
         ArrowFunctionBody::FunctionBody(body) => {
           is_non_side_effect_block_stmt(body)
@@ -526,23 +537,17 @@ fn is_supported_get_prop(prop: &ObjectProperty) -> bool {
         body => body.as_expression().is_some_and(is_non_side_effect_expr),
       },
       _ => false,
-    }
+    },
   }
 }
 
-fn get_prop_return_expr<'a>(
-  prop: &'a ObjectProperty<'a>,
-) -> Option<&'a Expression<'a>> {
-  if prop.method {
-    match &prop.value {
-      Expression::FunctionExpression(func) => func
-        .body
-        .as_ref()
-        .and_then(|b| get_block_stmt_return_expr(b)),
-      _ => None,
-    }
-  } else {
-    match &prop.value {
+fn get_prop_return_expr<'a>(prop: GetProp<'a>) -> Option<&'a Expression<'a>> {
+  match prop {
+    GetProp::Method(func) => func
+      .body
+      .as_ref()
+      .and_then(|b| get_block_stmt_return_expr(b)),
+    GetProp::Value(value) => match value {
       Expression::FunctionExpression(func) => func
         .body
         .as_ref()
@@ -554,7 +559,7 @@ fn get_prop_return_expr<'a>(
         body => body.as_expression(),
       },
       _ => None,
-    }
+    },
   }
 }
 

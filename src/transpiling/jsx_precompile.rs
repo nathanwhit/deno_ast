@@ -49,7 +49,8 @@ impl<'a> JsxPrecompile<'a> {
     skip_prop_serialize: Option<Vec<String>>,
   ) -> Self {
     Self {
-      ast: AstBuilder::new(allocator),
+      // switched to the program's node id counter in `visit_program`
+      ast: AstBuilder::new_fresh(allocator),
       import_source: import_source.unwrap_or_else(|| "react".to_string()),
       skip_serialize,
       skip_prop_serialize,
@@ -936,10 +937,8 @@ impl<'a> JsxPrecompile<'a> {
             let Some(attr_value) = &jsx_attr.value else {
               let prop = ObjectPropertyKind::new_object_property(
                 SPAN,
-                PropertyKind::Init,
                 prop_key,
                 Expression::new_boolean_literal(SPAN, true, &self.ast),
-                false,
                 false,
                 &self.ast,
               );
@@ -979,13 +978,7 @@ impl<'a> JsxPrecompile<'a> {
                 let normalized = normalize_lit_str(s);
                 let value_expr = self.string_lit_expr(&normalized);
                 let prop = ObjectPropertyKind::new_object_property(
-                  SPAN,
-                  PropertyKind::Init,
-                  prop_key,
-                  value_expr,
-                  false,
-                  false,
-                  &self.ast,
+                  SPAN, prop_key, value_expr, false, &self.ast,
                 );
                 props.push(prop);
               }
@@ -997,10 +990,8 @@ impl<'a> JsxPrecompile<'a> {
                     if let Some(e) = expr.as_expression() {
                       let prop = ObjectPropertyKind::new_object_property(
                         SPAN,
-                        PropertyKind::Init,
                         prop_key,
                         e.clone_in(self.ast.allocator()),
-                        false,
                         false,
                         &self.ast,
                       );
@@ -1033,10 +1024,8 @@ impl<'a> JsxPrecompile<'a> {
           PropertyKey::new_static_identifier(SPAN, "children", &self.ast);
         let prop = ObjectPropertyKind::new_object_property(
           SPAN,
-          PropertyKind::Init,
           children_key,
           expr,
-          false,
           false,
           &self.ast,
         );
@@ -1522,6 +1511,7 @@ impl<'a> JsxPrecompile<'a> {
 
 impl<'a> VisitMut<'a> for JsxPrecompile<'a> {
   fn visit_program(&mut self, program: &mut Program<'a>) {
+    self.ast.set_counter(program.next_node_id);
     // Visit children first (transforms expressions)
     walk_mut::walk_program(self, program);
 

@@ -23,9 +23,9 @@ pub struct ImportDeclsToVarDecls<'a> {
 }
 
 impl<'a> ImportDeclsToVarDecls<'a> {
-  pub fn new(allocator: &'a Allocator) -> Self {
+  pub fn new(allocator: &'a Allocator, program: &Program<'a>) -> Self {
     Self {
-      ast: AstBuilder::new(allocator),
+      ast: AstBuilder::from_program(allocator, program),
     }
   }
 }
@@ -175,9 +175,9 @@ pub struct StripExports<'a> {
 }
 
 impl<'a> StripExports<'a> {
-  pub fn new(allocator: &'a Allocator) -> Self {
+  pub fn new(allocator: &'a Allocator, program: &Program<'a>) -> Self {
     Self {
-      ast: AstBuilder::new(allocator),
+      ast: AstBuilder::from_program(allocator, program),
     }
   }
 }
@@ -295,7 +295,6 @@ fn create_await_import_expr<'a>(
         };
         attributes.push(ObjectPropertyKind::new_object_property(
           SPAN,
-          PropertyKind::Init,
           key,
           Expression::new_string_literal(
             SPAN,
@@ -304,17 +303,14 @@ fn create_await_import_expr<'a>(
             ast,
           ),
           false,
-          false,
           ast,
         ));
       }
       let mut properties = ArenaVec::new_in(ast);
       properties.push(ObjectPropertyKind::new_object_property(
         SPAN,
-        PropertyKind::Init,
         PropertyKey::new_static_identifier(SPAN, "with", ast),
         Expression::new_object_expression(SPAN, attributes, ast),
-        false,
         false,
         ast,
       ));
@@ -340,9 +336,9 @@ pub struct CjsScriptExports<'a> {
 }
 
 impl<'a> CjsScriptExports<'a> {
-  pub fn new(allocator: &'a Allocator) -> Self {
+  pub fn new(allocator: &'a Allocator, program: &Program<'a>) -> Self {
     Self {
-      ast: AstBuilder::new(allocator),
+      ast: AstBuilder::from_program(allocator, program),
     }
   }
 
@@ -465,9 +461,9 @@ pub struct RemoveLabeledTypes<'a> {
 }
 
 impl<'a> RemoveLabeledTypes<'a> {
-  pub fn new(allocator: &'a Allocator) -> Self {
+  pub fn new(allocator: &'a Allocator, program: &Program<'a>) -> Self {
     Self {
-      ast: AstBuilder::new(allocator),
+      ast: AstBuilder::from_program(allocator, program),
     }
   }
 }
@@ -513,10 +509,10 @@ pub struct HoistFieldInitializers<'a> {
 }
 
 impl<'a> HoistFieldInitializers<'a> {
-  pub fn new(allocator: &'a Allocator, source_text: &'a str) -> Self {
+  pub fn new(allocator: &'a Allocator, program: &Program<'a>) -> Self {
     Self {
-      ast: AstBuilder::new(allocator),
-      source_text,
+      ast: AstBuilder::from_program(allocator, program),
+      source_text: program.source_text,
       var_scopes: Vec::new(),
       next_temp_var: 0,
     }
@@ -747,29 +743,29 @@ mod test {
 
   #[track_caller]
   fn test_transform_import(src: &str, expected_output: &str) {
-    let allocator = Allocator::default();
-    let mut transform = ImportDeclsToVarDecls::new(&allocator);
-    run_transform(&allocator, &mut transform, src, expected_output);
+    run_transform(src, expected_output, |allocator, program| {
+      ImportDeclsToVarDecls::new(allocator, program).visit_program(program);
+    });
   }
 
   #[track_caller]
   fn test_transform_strip(src: &str, expected_output: &str) {
-    let allocator = Allocator::default();
-    let mut transform = StripExports::new(&allocator);
-    run_transform(&allocator, &mut transform, src, expected_output);
+    run_transform(src, expected_output, |allocator, program| {
+      StripExports::new(allocator, program).visit_program(program);
+    });
   }
 
   #[track_caller]
-  fn run_transform<'a>(
-    allocator: &'a Allocator,
-    transform: &mut impl VisitMut<'a>,
+  fn run_transform(
     src: &str,
     expected_output: &str,
+    transform: impl for<'a> FnOnce(&'a Allocator, &mut Program<'a>),
   ) {
+    let allocator = Allocator::default();
     let source_type = SourceType::tsx();
     let src_in_arena = allocator.alloc_str(src);
-    let mut ret = Parser::new(allocator, src_in_arena, source_type).parse();
-    transform.visit_program(&mut ret.program);
+    let mut ret = Parser::new(&allocator, src_in_arena, source_type).parse();
+    transform(&allocator, &mut ret.program);
     let output = Codegen::new().build(&ret.program).code;
     let output = output.trim_end();
     assert_eq!(output, expected_output);

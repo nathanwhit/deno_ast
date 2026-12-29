@@ -38,7 +38,7 @@ url = { version = "2.5.4", features = ["serde"] }
 unicode-width = "0.2.0"
 thiserror = "2.0.12"
 
-oxc = { version = "0.160.0", features = [
+oxc = { version = "0.165.1", features = [
   "semantic",
   "codegen",
   "transformer",
@@ -46,7 +46,7 @@ oxc = { version = "0.160.0", features = [
 ] }
 # Re-exported as `deno_ast::oxc::sourcemap`. Keep this requirement in sync with
 # oxc_codegen's so both resolve to the same crate (`CodegenReturn::map` type).
-oxc_sourcemap = { version = "10.0.0", optional = true }
+oxc_sourcemap = { version = "11.0.0", optional = true }
 
 [dev-dependencies]
 pretty_assertions = "1.4.1"
