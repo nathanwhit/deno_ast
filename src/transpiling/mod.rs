@@ -164,6 +164,9 @@ pub enum DecoratorsTranspileOption {
   #[default]
   None,
   /// TC39 Decorators Proposal - https://github.com/tc39/proposal-decorators
+  ///
+  /// Decorators and auto-accessors are lowered, with the runtime helpers
+  /// inlined.
   Ecma,
   /// TypeScript experimental decorators.
   LegacyTypeScript {
@@ -250,12 +253,6 @@ impl<'a> ParsedSource<'a> {
 
     let transpile_options =
       resolve_transpile_options(self.media_type, transpile_options);
-    ensure_no_ecma_decorators(
-      &self.program,
-      &transpile_options,
-      &self.specifier,
-      self.text_info_lazy(),
-    )?;
 
     // If @jsxImportSource pragma is found in comments, switch to automatic
     // runtime to match SWC/Babel behavior where @jsxImportSource implies
@@ -641,9 +638,10 @@ fn build_transform_options(
 
   let decorator = match &options.decorators {
     DecoratorsTranspileOption::None => DecoratorOptions::default(),
+    // no target is set, so lowering has to be requested explicitly
     DecoratorsTranspileOption::Ecma => DecoratorOptions {
       legacy: false,
-      lower: None,
+      lower: Some(true),
       emit_decorator_metadata: false,
       strict_null_checks: true,
     },
@@ -742,46 +740,6 @@ fn keep_type_export_specifiers(
   }
 }
 
-/// oxc can't lower TC39 decorators, so error instead of emitting code that
-/// fails to parse in runtimes without native decorator support.
-fn ensure_no_ecma_decorators(
-  program: &Program<'_>,
-  options: &TranspileOptions,
-  specifier: &ModuleSpecifier,
-  text_info: &crate::SourceTextInfo,
-) -> Result<(), ParseDiagnosticsError> {
-  use oxc::ast_visit::Visit;
-
-  struct FindDecorator(Option<oxc::span::Span>);
-  impl<'a> Visit<'a> for FindDecorator {
-    fn visit_decorator(&mut self, it: &oxc::ast::ast::Decorator<'a>) {
-      self.0.get_or_insert(it.span);
-    }
-  }
-
-  if !matches!(options.decorators, DecoratorsTranspileOption::Ecma) {
-    return Ok(());
-  }
-  let mut finder = FindDecorator(None);
-  finder.visit_program(program);
-  match finder.0 {
-    Some(span) => {
-      Err(ParseDiagnosticsError(vec![ParseDiagnostic::from_message(
-        concat!(
-          "TC39 decorators are not supported. Use TypeScript's experimental ",
-          "decorators instead by setting \"experimentalDecorators\": true in ",
-          "the compiler options."
-        )
-        .to_string(),
-        specifier,
-        text_info.clone(),
-        span,
-      )]))
-    }
-    None => Ok(()),
-  }
-}
-
 #[derive(Debug, Error, JsError)]
 pub enum TransformProgramError {
   #[class(inherit)]
@@ -803,7 +761,6 @@ pub fn transform_program<'a>(
 ) -> Result<(), TransformProgramError> {
   ensure_no_fatal_diagnostics(diagnostics.for_module_kind(module_kind))?;
   let text_info = crate::SourceTextInfo::new(program.source_text.into());
-  ensure_no_ecma_decorators(program, options, specifier, &text_info)?;
   ensure_no_classic_jsx_pragmas_with_automatic_runtime(
     program, options, specifier, &text_info,
   )?;
@@ -1794,42 +1751,285 @@ export class A {
   }
 
   #[test]
-  fn test_transpile_decorators_proposal_errors() {
-    // oxc can't lower TC39 decorators, and emitting them unchanged fails to
-    // parse in V8, so this is reported as an error at the decorator.
-    let err = transpile_with_options(
-      "file:///mod.ts",
-      r#"function logged(f: any, c: any) { return f; }
-class A { @logged m() { return 1; } }
-"#,
-      &TranspileOptions {
-        decorators: DecoratorsTranspileOption::Ecma,
-        ..Default::default()
-      },
-    )
-    .unwrap_err();
-    assert_eq!(
-      err.to_string(),
-      [
-        "SyntaxError: TC39 decorators are not supported. Use TypeScript's experimental decorators instead by setting \"experimentalDecorators\": true in the compiler options.",
-        "  |",
-        "2 | class A { @logged m() { return 1; } }",
-        "  |           ~~~~~~~",
-        "    at file:///mod.ts:2:11",
-      ]
-      .join("\n")
-    );
-
-    // code without decorators is unaffected
-    transpile_with_options(
-      "file:///mod.ts",
-      "class A { m() {} }",
+  fn test_transpile_tc39_decorators_cjs_inlines_helpers() {
+    let code = transpile_with_options(
+      "file:///mod.cts",
+      "function dec(..._: any[]) {}\nclass A { @dec m() {} }\nexport = A;\n",
       &TranspileOptions {
         decorators: DecoratorsTranspileOption::Ecma,
         ..Default::default()
       },
     )
     .unwrap();
+    assert!(!code.contains("require("), "{code}");
+    assert!(code.contains("function _decoratorStart("), "{code}");
+    assert!(code.contains("function _setClassName("), "{code}");
+  }
+
+  #[test]
+  fn test_transpile_tc39_decorators_helper_dependency_names() {
+    // a helper only another helper calls is declared under a fresh name
+    let code = transpile_with_options(
+      "file:///mod.ts",
+      "const _setClassName = 1;\nfunction dec(..._: any[]) {}\nclass A { @dec m() {} }\n",
+      &TranspileOptions {
+        decorators: DecoratorsTranspileOption::Ecma,
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    assert!(code.contains("function _setClassName2("), "{code}");
+    assert!(code.contains("_setClassName2(desc.value, name)"), "{code}");
+    assert!(code.contains("const _setClassName = 1;"), "{code}");
+  }
+
+  #[test]
+  fn test_transpile_tc39_decorators() {
+    let options = TranspileOptions {
+      decorators: DecoratorsTranspileOption::Ecma,
+      ..Default::default()
+    };
+    let code = transpile_with_options(
+      "file:///mod.ts",
+      r#"// Copyright 2024 the authors.
+
+function dec(value: any, _ctx: ClassMethodDecoratorContext) {
+  return value;
+}
+export class A {
+  @dec m() {}
+}
+"#,
+      &options,
+    )
+    .unwrap();
+    // the header stays at the top, above the inlined helpers
+    assert!(
+      code.starts_with(
+        "// Copyright 2024 the authors.\nfunction _runInitializers("
+      ),
+      "{code}"
+    );
+    for helper in [
+      "_runInitializers",
+      "_decorateElement",
+      "_decoratorStart",
+      "_decoratorMetadata",
+      // called by `decoratorStart` and `decorateElement`
+      "_setClassName",
+    ] {
+      assert_eq!(
+        code.matches(&format!("function {helper}(")).count(),
+        1,
+        "{helper}: {code}"
+      );
+    }
+    assert!(!code.contains(helpers::HELPER_MODULE), "{code}");
+    let (_, rest) = code.split_once("\nvar _m_dec;\n").unwrap();
+    assert_eq!(
+      rest,
+      r#"let _init;
+function dec(value, _ctx) {
+  return value;
+}
+_m_dec = [[void 0, dec]];
+export class A {
+  constructor() {
+    _runInitializers(_init, 5, this);
+  }
+  m() {}
+}
+_init = _decoratorStart(null);
+_decorateElement(_init, 1, "m", _m_dec, A);
+_decoratorMetadata(_init, A);
+"#
+    );
+
+    // code without decorators is unaffected
+    assert_eq!(
+      transpile_with_options("file:///mod.ts", "class A { m() {} }", &options)
+        .unwrap(),
+      "class A {\n  m() {}\n}\n"
+    );
+  }
+
+  #[test]
+  fn test_transpile_tc39_decorators_runtime() {
+    let source = r#"const log: string[] = [];
+function dec(tag: string) {
+  log.push("evaluate " + tag);
+  return function (value: any, ctx: any) {
+    log.push(`apply ${tag}: ${ctx.kind} ${String(ctx.name)} static=${ctx.static} private=${ctx.private}`);
+    ctx.metadata[tag] = true;
+    ctx.addInitializer(function (this: any) {
+      log.push(`initializer ${tag}: ${typeof this === "function" ? this.name : typeof this}`);
+    });
+    switch (ctx.kind) {
+      case "class":
+        return class extends value {
+          static replaced = true;
+        };
+      case "method":
+        return function (this: any, ...args: any[]) {
+          return "wrapped " + value.apply(this, args);
+        };
+      case "getter":
+        return function (this: any) {
+          return "got " + value.call(this);
+        };
+      case "setter":
+        return function (this: any, v: any) {
+          value.call(this, "set " + v);
+        };
+      case "field":
+        return (initial: any) => initial + " from " + tag;
+      case "accessor":
+        return {
+          get(this: any) {
+            return "accessed " + value.get.call(this);
+          },
+          set(this: any, v: any) {
+            value.set.call(this, v);
+          },
+          init: (initial: any) => initial + " from " + tag,
+        };
+    }
+  };
+}
+let privateAccess: any;
+@dec("class")
+class A {
+  @dec("method") method() {
+    return "method";
+  }
+  @dec("static") static staticMethod() {
+    return "static";
+  }
+  @dec("getter") get value() {
+    return this.#private;
+  }
+  @dec("setter") set value(v: string) {
+    this.#private = v;
+  }
+  @dec("field") field = "field";
+  @dec("private") #private = "private";
+  @dec("accessor") accessor accessor = "accessor";
+  @((_: any, ctx: any) => {
+    privateAccess = ctx.access;
+  }) #privateMethod() {
+    return "privateMethod";
+  }
+}
+const a = new A() as any;
+log.push(a.method());
+log.push((A as any).staticMethod());
+log.push(a.value);
+a.value = "x";
+log.push(a.value);
+log.push(a.field);
+log.push(a.accessor);
+log.push(privateAccess.get(a).call(a));
+log.push("replaced " + (A as any).replaced + " name " + A.name);
+log.push("metadata " + Object.keys((A as any)[Symbol.metadata]).join(","));
+console.log(log.join("\n"));
+"#;
+    let code = transpile_with_options(
+      "file:///mod.ts",
+      source,
+      &TranspileOptions {
+        decorators: DecoratorsTranspileOption::Ecma,
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    // the emitted code has no decorators left and imports nothing
+    with_parsed_program("file:///mod.js", &code, |_, parsed| {
+      use oxc::ast_visit::Visit;
+      struct FindDecorator(bool);
+      impl<'a> Visit<'a> for FindDecorator {
+        fn visit_decorator(&mut self, _it: &oxc::ast::ast::Decorator<'a>) {
+          self.0 = true;
+        }
+      }
+      let parsed = parsed.unwrap();
+      let mut finder = FindDecorator(false);
+      finder.visit_program(parsed.program());
+      assert!(!finder.0, "{code}");
+      assert!(parsed.module_record().requested_modules.is_empty());
+    });
+
+    let output = match std::process::Command::new("deno")
+      .args(["run", "--no-config", "--quiet", "-"])
+      .stdin(std::process::Stdio::piped())
+      .stdout(std::process::Stdio::piped())
+      .stderr(std::process::Stdio::piped())
+      .spawn()
+    {
+      Ok(mut child) => {
+        use std::io::Write;
+        child
+          .stdin
+          .take()
+          .unwrap()
+          .write_all(code.as_bytes())
+          .unwrap();
+        child.wait_with_output().unwrap()
+      }
+      Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+        #[allow(clippy::print_stderr)]
+        {
+          eprintln!("skipping: deno is not installed");
+        }
+        return;
+      }
+      Err(err) => panic!("{err}"),
+    };
+    assert!(
+      output.status.success(),
+      "{}\n{code}",
+      String::from_utf8_lossy(&output.stderr)
+    );
+    // The semantics of the latest proposal. These differ from the 2022-03
+    // version swc implemented, which ran the extra initializers of fields
+    // and accessors with the method ones, and the ones of static methods
+    // with the class before it was replaced.
+    assert_eq!(
+      String::from_utf8(output.stdout).unwrap(),
+      r#"evaluate class
+evaluate method
+evaluate static
+evaluate getter
+evaluate setter
+evaluate field
+evaluate private
+evaluate accessor
+apply static: method staticMethod static=true private=false
+apply method: method method static=false private=false
+apply getter: getter value static=false private=false
+apply setter: setter value static=false private=false
+apply accessor: accessor accessor static=false private=false
+apply field: field field static=false private=false
+apply private: field #private static=false private=true
+apply class: class A static=undefined private=undefined
+initializer static: 
+initializer class: 
+initializer method: object
+initializer getter: object
+initializer setter: object
+initializer field: object
+initializer private: object
+initializer accessor: object
+wrapped method
+wrapped static
+got private from private
+got set x
+field from field
+accessed accessor from accessor
+privateMethod
+replaced true name 
+metadata static,method,getter,setter,accessor,field,private,class
+"#
+    );
   }
 
   /// Parses `source` as a program, with the media type taken from

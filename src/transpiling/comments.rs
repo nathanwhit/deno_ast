@@ -107,7 +107,11 @@ impl CommentAnchors {
       }
     }
 
-    move_header_above_inserted_statements(program, orphaned_header_start);
+    move_header_above_inserted_statements(
+      program,
+      self.first_statement_start,
+      orphaned_header_start,
+    );
   }
 }
 
@@ -142,24 +146,28 @@ impl<'a> Visit<'a> for LiveNodes {
 /// by a blank line. The others document the statement and stay with it.
 fn move_header_above_inserted_statements(
   program: &mut Program<'_>,
+  first_statement_start: Option<u32>,
   orphaned_header_start: Option<u32>,
 ) {
-  // the inlined helpers have no span. Like swc, other inserted statements
-  // (ex. the JSX runtime's import) stay above the header.
-  let inserted_count = program
-    .body
-    .iter()
-    .take_while(|stmt| {
-      stmt.span() == oxc::span::SPAN
-        && matches!(stmt, Statement::FunctionDeclaration(_))
-    })
-    .count();
-  if inserted_count == 0 {
+  // The inlined helpers have no span. Like swc, other inserted statements
+  // before them (ex. the JSX runtime's import) stay above the header.
+  if !program.body.first().is_some_and(|stmt| {
+    stmt.span() == oxc::span::SPAN
+      && matches!(stmt, Statement::FunctionDeclaration(_))
+  }) {
     return;
   }
-  let Some(next_start) =
-    program.body.get(inserted_count).map(|s| s.span().start)
-  else {
+  // the start of the first statement, or of the one after it when it was
+  // removed
+  let Some(next_start) = (match orphaned_header_start {
+    Some(_) => program
+      .body
+      .iter()
+      .filter(|stmt| stmt.span() != oxc::span::SPAN)
+      .map(|stmt| stmt.span().start)
+      .min(),
+    None => first_statement_start,
+  }) else {
     return;
   };
   let source_text = program.source_text;
