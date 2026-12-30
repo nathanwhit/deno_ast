@@ -1571,6 +1571,63 @@ console.log(used);
   }
 
   #[test]
+  fn test_transpile_esm_errors_on_cjs_syntax() {
+    // swc emitted these unchanged in an ES module, so V8 failed to parse the
+    // output; they lower to `require`/`module.exports`, which don't exist in
+    // an ES module, so error like tsc instead of failing at runtime
+    for (source, message) in [
+      (
+        "import mod = require(\"./mod.ts\");\nconsole.log(mod);\n",
+        "Import assignment cannot be used when targeting ECMAScript modules.",
+      ),
+      (
+        "export import mod = require(\"./mod.ts\");\n",
+        "Import assignment cannot be used when targeting ECMAScript modules.",
+      ),
+      (
+        "const x = 1;\nexport = x;\n",
+        "Export assignment cannot be used when targeting ECMAScript modules.",
+      ),
+    ] {
+      with_parsed_program("file:///mod.ts", source, |allocator, parsed| {
+        let mut parsed = parsed.unwrap();
+        let err = transpile_parsed(
+          allocator,
+          &mut parsed,
+          Some(ModuleKind::Esm),
+          &Default::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains(message), "{source}: {err}");
+        // allowed when transpiling as CommonJS
+        transpile_parsed(
+          allocator,
+          &mut parsed,
+          Some(ModuleKind::Cjs),
+          &Default::default(),
+        )
+        .unwrap();
+      });
+    }
+
+    // type-only imports and entity name aliases are fine in an ES module
+    let source = r#"import type T = require("./mod.ts");
+namespace N { export const v = 1; }
+import v = N.v;
+console.log(v);
+"#;
+    with_parsed_program("file:///mod.ts", source, |allocator, parsed| {
+      transpile_parsed(
+        allocator,
+        &mut parsed.unwrap(),
+        Some(ModuleKind::Esm),
+        &Default::default(),
+      )
+      .unwrap();
+    });
+  }
+
+  #[test]
   fn test_transpile_jsx_import_source_cjs_with_ts_export_equals() {
     let specifier = ModuleSpecifier::parse("file:///mod.tsx").unwrap();
     let source = r#"

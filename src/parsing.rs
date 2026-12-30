@@ -241,9 +241,11 @@ fn parse<'a>(
         }),
     );
   }
+  let script_module_diagnostics =
+    get_cjs_syntax_diagnostics(&ret.program, &specifier, &source_text_info);
   let diagnostics = ParseDiagnostics {
     diagnostics,
-    script_module_diagnostics: Vec::new(),
+    script_module_diagnostics,
   };
 
   // Run semantic analysis to assign scope-aware symbol/reference ids. This is
@@ -270,6 +272,57 @@ fn parse<'a>(
     diagnostics,
     scoping,
   })
+}
+
+/// Errors for TypeScript's CommonJS syntax (`import x = require()`,
+/// `export import x = require()` and `export = x`), which can't be used in
+/// an ES module. They're only reported when the module is transpiled as an
+/// ES module; in a CommonJS module the syntax lowers to `require` and
+/// `module.exports`.
+fn get_cjs_syntax_diagnostics(
+  program: &Program,
+  specifier: &ModuleSpecifier,
+  source_text_info: &dyn Fn() -> SourceTextInfo,
+) -> Vec<ParseDiagnostic> {
+  const IMPORT_ASSIGNMENT_MESSAGE: &str = "Import assignment cannot be used when targeting ECMAScript modules. Consider using 'import * as ns from \"mod\"', 'import {a} from \"mod\"', 'import d from \"mod\"', or another module format instead.";
+  const EXPORT_ASSIGNMENT_MESSAGE: &str = "Export assignment cannot be used when targeting ECMAScript modules. Consider using 'export default' or another module format instead.";
+
+  fn is_require_import(import_equals: &TSImportEqualsDeclaration) -> bool {
+    !import_equals.import_kind.is_type()
+      && matches!(
+        import_equals.module_reference,
+        TSModuleReference::ExternalModuleReference(_)
+      )
+  }
+
+  let mut diagnostics = Vec::new();
+  for stmt in &program.body {
+    let message = match stmt {
+      Statement::TSImportEqualsDeclaration(import_equals)
+        if is_require_import(import_equals) =>
+      {
+        IMPORT_ASSIGNMENT_MESSAGE
+      }
+      Statement::ExportDeclaration(export_decl)
+        if matches!(
+          &export_decl.declaration,
+          Declaration::TSImportEqualsDeclaration(import_equals)
+            if is_require_import(import_equals)
+        ) =>
+      {
+        IMPORT_ASSIGNMENT_MESSAGE
+      }
+      Statement::TSExportAssignment(_) => EXPORT_ASSIGNMENT_MESSAGE,
+      _ => continue,
+    };
+    diagnostics.push(ParseDiagnostic::from_message(
+      message.to_string(),
+      specifier,
+      source_text_info(),
+      stmt.span(),
+    ));
+  }
+  diagnostics
 }
 
 /// Returns the offset of the first non-whitespace character after everything
