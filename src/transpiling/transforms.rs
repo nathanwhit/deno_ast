@@ -731,6 +731,22 @@ impl<'a> VisitMut<'a> for HoistFieldInitializers<'a> {
   }
 }
 
+/// Emits import attributes with the `with` keyword, like swc did. Import
+/// assertions (`assert { type: "json" }`) are no longer supported by V8.
+pub fn import_assertions_to_attributes(program: &mut Program<'_>) {
+  for stmt in program.body.iter_mut() {
+    let with_clause = match stmt {
+      Statement::ImportDeclaration(n) => n.with_clause.as_deref_mut(),
+      Statement::ExportAllDeclaration(n) => n.with_clause.as_deref_mut(),
+      Statement::ExportFromDeclaration(n) => n.with_clause.as_deref_mut(),
+      _ => None,
+    };
+    if let Some(with_clause) = with_clause {
+      with_clause.keyword = WithClauseKeyword::With;
+    }
+  }
+}
+
 #[cfg(test)]
 mod test {
   use oxc::allocator::Allocator;
@@ -911,21 +927,5 @@ mod test {
       "namespace Test { export class Test {} }",
       "namespace Test {\n\texport class Test {}\n}",
     );
-  }
-}
-
-/// Emits import attributes with the `with` keyword, like swc did. Import
-/// assertions (`assert { type: "json" }`) are no longer supported by V8.
-pub fn import_assertions_to_attributes(program: &mut Program<'_>) {
-  for stmt in program.body.iter_mut() {
-    let with_clause = match stmt {
-      Statement::ImportDeclaration(n) => n.with_clause.as_deref_mut(),
-      Statement::ExportAllDeclaration(n) => n.with_clause.as_deref_mut(),
-      Statement::ExportFromDeclaration(n) => n.with_clause.as_deref_mut(),
-      _ => None,
-    };
-    if let Some(with_clause) = with_clause {
-      with_clause.keyword = WithClauseKeyword::With;
-    }
   }
 }
