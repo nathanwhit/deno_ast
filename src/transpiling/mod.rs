@@ -368,6 +368,7 @@ impl<'a> ParsedSource<'a> {
     ensure_no_transform_errors(&transform_ret.diagnostics)?;
     helpers::inline_helpers(allocator, &mut self.program)
       .map_err(TransformProgramError::Transform)?;
+    transforms::import_assertions_to_attributes(&mut self.program);
 
     // Apply custom post-transforms: transform any import declarations
     // inserted by the JSX transform to variable declarations
@@ -793,6 +794,7 @@ pub fn transform_program<'a>(
   ensure_no_transform_errors(&transform_ret.diagnostics)?;
   helpers::inline_helpers(allocator, program)
     .map_err(TransformProgramError::Transform)?;
+  transforms::import_assertions_to_attributes(program);
 
   Ok(())
 }
@@ -1568,6 +1570,34 @@ console.log(used);
         );
       });
     }
+  }
+
+  #[test]
+  fn test_transpile_import_assertions_emit_with() {
+    // swc emitted import assertions with the `with` keyword, which V8 still
+    // supports
+    let source = r#"import a from "./a.json" assert { type: "json" };
+export { b } from "./b.json" assert { type: "json" };
+export * from "./c.json" assert { type: "json" };
+console.log(a);
+"#;
+    with_parsed_program("file:///mod.ts", source, |allocator, parsed| {
+      let code = transpile_parsed(
+        allocator,
+        &mut parsed.unwrap(),
+        None,
+        &Default::default(),
+      )
+      .unwrap();
+      assert_eq!(
+        code,
+        r#"import a from "./a.json" with { type: "json" };
+export { b } from "./b.json" with { type: "json" };
+export * from "./c.json" with { type: "json" };
+console.log(a);
+"#
+      );
+    });
   }
 
   #[test]
