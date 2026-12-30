@@ -976,7 +976,7 @@ mod test {
       diagnostic.display_position(),
       crate::LineAndColumnDisplay {
         line_number: 1,
-        column_number: 2,
+        column_number: 3,
       }
     );
   }
@@ -1087,6 +1087,24 @@ mod test {
         "1 | setTimeout(() => {}),",
         "  |                      ~",
         "    at file:///my_file.ts:1:22",
+      ]
+      .join("\n")
+    );
+  }
+
+  #[test]
+  fn test_err_missing_semicolon_points_at_next_token() {
+    let diagnostic = parse_ts_module("const value = garbage test test;")
+      .err()
+      .unwrap();
+    assert_eq!(
+      diagnostic.to_string(),
+      [
+        "SyntaxError: Expected a semicolon or an implicit semicolon after a statement, but found none",
+        "  |",
+        "1 | const value = garbage test test;",
+        "  |                       ~~~~",
+        "    at file:///my_file.ts:1:23",
       ]
       .join("\n")
     );

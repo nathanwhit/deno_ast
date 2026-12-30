@@ -152,9 +152,13 @@ impl ParseDiagnostic {
   }
 }
 
-/// The parser reports errors like an unexpected end of file with an empty span
-/// after any trailing whitespace. Point those at the end of the preceding code
-/// instead so the diagnostic shows that code rather than a blank line.
+/// The parser reports some errors with an empty span, which shows a single `~`
+/// that can be on whitespace. Point those at the code instead:
+///
+/// - An error like an unexpected end of file is after any trailing whitespace,
+///   so point at the end of the preceding code instead of a blank line.
+/// - An error like a missing semicolon is at the end of the previous token,
+///   so point at the next token on the line, which is the unexpected one.
 fn adjust_empty_span_at_trailing_whitespace(
   span: Span,
   source: &SourceTextInfo,
@@ -167,14 +171,42 @@ fn adjust_empty_span_at_trailing_whitespace(
     return span;
   };
   let trimmed_len = preceding.trim_end().len();
-  if trimmed_len == preceding.len() || trimmed_len == 0 {
+  if trimmed_len != preceding.len() && trimmed_len != 0 {
+    // the span moved across a line, so point at the end of the code
+    if source.line_index(trimmed_len) != source.line_index(span.start as usize)
+    {
+      return Span::new(trimmed_len as u32, trimmed_len as u32);
+    }
     return span;
   }
-  // the span moved across a line, so point at the end of the code
-  if source.line_index(trimmed_len) == source.line_index(span.start as usize) {
-    return span;
+  next_token_span_on_line(span, text).unwrap_or(span)
+}
+
+/// Gets the span of the token after the whitespace following `span`, when
+/// it's on the same line.
+fn next_token_span_on_line(span: Span, text: &str) -> Option<Span> {
+  let following = text.get(span.start as usize..)?;
+  let whitespace_len = following
+    .find(|c: char| !c.is_whitespace() || c == '\n' || c == '\r')
+    .unwrap_or(following.len());
+  if whitespace_len == 0 {
+    return None;
   }
-  Span::new(trimmed_len as u32, trimmed_len as u32)
+  let token = &following[whitespace_len..];
+  let first_char = token.chars().next()?;
+  if first_char == '\n' || first_char == '\r' {
+    return None;
+  }
+  let is_word_char = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+  let token_len = if is_word_char(first_char) {
+    token
+      .find(|c: char| !is_word_char(c))
+      .unwrap_or(token.len())
+  } else {
+    first_char.len_utf8()
+  };
+  let start = span.start + whitespace_len as u32;
+  Some(Span::new(start, start + token_len as u32))
 }
 
 impl Diagnostic for ParseDiagnostic {
